@@ -8,6 +8,7 @@
 #include "sqstring.h"
 #include "sqcompiler.h"
 #include "sqlexer.h"
+#include "sq_hooks.h"
 
 #define CUR_CHAR (_currdata)
 #define RETURN_TOKEN(t) { _prevtoken = _curtoken; _curtoken = t; return t;}
@@ -122,7 +123,36 @@ void SQLexer::LexBlockComment()
 }
 void SQLexer::LexLineComment()
 {
-    do { NEXT(); } while (CUR_CHAR != _SC('\n') && (!IS_EOB()));
+    /* When called, CUR_CHAR is the second '/' of a '//' sequence.
+     * A third '/' makes it a '///' doc-comment — capture the text and
+     * emit a DOC event so Python can associate type annotations with the
+     * next FUNC_DEF or KEY event in the stream. */
+    NEXT(); /* advance past second '/' */
+    if (CUR_CHAR == _SC('/')) {
+        NEXT(); /* consume third '/' */
+        /* Require at least one space/tab after '///' — otherwise it's a
+         * decorative divider (////....) and we skip it silently. */
+        if (CUR_CHAR != _SC(' ') && CUR_CHAR != _SC('\t')) {
+            while (CUR_CHAR != _SC('\n') && !IS_EOB()) NEXT();
+            return;
+        }
+        /* doc comment: skip optional whitespace, collect text */
+        while (CUR_CHAR == _SC(' ') || CUR_CHAR == _SC('\t')) NEXT();
+        char buf[512];
+        int  len = 0;
+        while (CUR_CHAR != _SC('\n') && !IS_EOB() && len < 511) {
+            buf[len++] = (char)CUR_CHAR;
+            NEXT();
+        }
+        /* trim trailing whitespace */
+        while (len > 0 && (buf[len-1] == ' ' || buf[len-1] == '\t' || buf[len-1] == '\r'))
+            len--;
+        buf[len] = '\0';
+        if (len > 0) SQ_HOOK_DOC(buf, _currentline);
+        return;
+    }
+    /* regular '//' comment — skip rest of line */
+    while (CUR_CHAR != _SC('\n') && !IS_EOB()) NEXT();
 }
 
 SQInteger SQLexer::Lex()

@@ -13,6 +13,7 @@
 #include "sqlexer.h"
 #include "sqvm.h"
 #include "sqtable.h"
+#include "sq_hooks.h" /* symbol emission hooks — not part of upstream */
 
 #define EXPR   1
 #define OBJECT 2
@@ -388,7 +389,12 @@ public:
             SQInteger pos = _es.epos;
             if(ds == EXPR) Error(_SC("can't assign expression"));
             else if(ds == BASE) Error(_SC("'base' cannot be modified"));
-            Lex(); Expression();
+            Lex();
+            if(op == TK_NEWSLOT)
+                SQ_HOOK_NEWSLOT(_lex._currentline); /* any newslot: register the key */
+            if(op == TK_NEWSLOT && _token == _SC('{'))
+                SQ_HOOK_NEWSLOT_TABLE(_lex._currentline); /* RHS is a table literal */
+            Expression();
 
             switch(op){
             case TK_NEWSLOT:
@@ -621,7 +627,7 @@ public:
             case _SC('.'):
                 pos = -1;
                 Lex();
-
+                SQ_HOOK_MEMBER_ACCESS(_lex._svalue, _lex._currentline); /* emit before Expect() advances */
                 _fs->AddInstruction(_OP_LOAD, _fs->PushTarget(), _fs->GetConstant(Expect(TK_IDENTIFIER)));
                 if(_es.etype==BASE) {
                     Emit2ArgsOP(_OP_GET);
@@ -639,6 +645,7 @@ public:
             case _SC('['):
                 if(_lex._prevtoken == _SC('\n')) Error(_SC("cannot break deref/or comma needed after [exp]=exp slot declaration"));
                 Lex(); Expression(); Expect(_SC(']'));
+                SQ_HOOK_SUBSCRIPT_END();
                 pos = -1;
                 if(_es.etype==BASE) {
                     Emit2ArgsOP(_OP_GET);
@@ -735,6 +742,7 @@ public:
         case TK_THIS:{
                 SQObject id;
                 SQObject constant;
+                if(_token == TK_IDENTIFIER) SQ_HOOK_IDENT(_lex._svalue, _lex._currentline); /* chain root */
 
                 switch(_token) {
                     case TK_IDENTIFIER:  id = _fs->CreateString(_lex._svalue);       break;
@@ -811,6 +819,7 @@ public:
         case TK_DOUBLE_COLON:  // "::"
             _fs->AddInstruction(_OP_LOADROOT, _fs->PushTarget());
             _es.etype = OBJECT;
+            SQ_HOOK_DOUBLE_COLON(); /* next member_access carries the global root name */
             _token = _SC('.'); /* hack: drop into PrefixExpr, case '.'*/
             _es.epos = -1;
             return _es.epos;
@@ -973,6 +982,8 @@ public:
     void ParseTableOrClass(SQInteger separator,SQInteger terminator)
     {
         SQInteger tpos = _fs->GetCurrentPos(),nkeys = 0;
+        bool ps_emit_tbl = (separator == _SC(',') && terminator == _SC('}'));
+        if(ps_emit_tbl) SQ_HOOK_TABLE_OPEN(_lex._currentline);
         while(_token != terminator) {
             bool hasattrs = false;
             bool isstatic = false;
@@ -993,6 +1004,7 @@ public:
             case TK_CONSTRUCTOR:{
                 SQInteger tk = _token;
                 Lex();
+                if(tk == TK_FUNCTION) SQ_HOOK_TABLE_KEY(_lex._svalue, _lex._currentline); /* function name is a table key */
                 SQObject id = tk == TK_FUNCTION ? Expect(TK_IDENTIFIER) : _fs->CreateString(_SC("constructor"));
 				_fs->AddInstruction(_OP_LOAD, _fs->PushTarget(), _fs->GetConstant(id));
 				SQInteger boundtarget = 0xFF;
@@ -1006,6 +1018,7 @@ public:
                                 }
                                 break;
             case _SC('['):
+                SQ_HOOK_COMPUTED_KEY(_lex._currentline);
                 Lex(); CommaExpr(); Expect(_SC(']'));
                 Expect(_SC('=')); Expression();
                 break;
@@ -1016,6 +1029,7 @@ public:
                     break;
                 }
             default :
+                SQ_HOOK_TABLE_KEY(_lex._svalue, _lex._currentline); /* emit before Expect() advances */
                 _fs->AddInstruction(_OP_LOAD, _fs->PushTarget(), _fs->GetConstant(Expect(TK_IDENTIFIER)));
                 Expect(_SC('=')); Expression();
             }
@@ -1037,6 +1051,7 @@ public:
         }
         if(separator == _SC(',')) //hack recognizes a table from the separator
             _fs->SetInstructionParam(tpos, 1, nkeys);
+        if(ps_emit_tbl) SQ_HOOK_TABLE_CLOSE();
         Lex();
     }
     void LocalDeclStatement()
@@ -1299,7 +1314,9 @@ public:
     void FunctionStatement()
     {
         SQObject id;
+        SQ_HOOK_FUNC_DEF_BEGIN();
         Lex(); id = Expect(TK_IDENTIFIER);
+        SQ_HOOK_FUNC_QUALIFIER(_stringval(id));
         _fs->PushTarget(0);
         _fs->AddInstruction(_OP_LOAD, _fs->PushTarget(), _fs->GetConstant(id));
         if(_token == TK_DOUBLE_COLON) Emit2ArgsOP(_OP_GET);
@@ -1307,6 +1324,7 @@ public:
         while(_token == TK_DOUBLE_COLON) {
             Lex();
             id = Expect(TK_IDENTIFIER);
+            SQ_HOOK_FUNC_QUALIFIER(_stringval(id));
             _fs->AddInstruction(_OP_LOAD, _fs->PushTarget(), _fs->GetConstant(id));
             if(_token == TK_DOUBLE_COLON) Emit2ArgsOP(_OP_GET);
         }
@@ -1326,7 +1344,9 @@ public:
         Lex();
         es = _es;
         _es.donot_get = true;
+        SQ_HOOK_CLASS_NAME_PUSH(); /* MEMBER events inside here are a class name path */
         PrefixedExpr();
+        SQ_HOOK_CLASS_NAME_POP();
         if(_es.etype == EXPR) {
             Error(_SC("invalid class name"));
         }
@@ -1453,7 +1473,8 @@ public:
 	}
     void FunctionExp(bool lambda = false)
     {
-        Lex(); 
+        SQ_HOOK_FUNC_EXP_START(); /* capture owner.key from last IDENT/MEMBER before <- */
+        Lex();
 		SQInteger boundtarget = 0xFF;
 		if (_token == _SC('[')) {
 			boundtarget = ParseBindEnv();
@@ -1489,7 +1510,9 @@ public:
         Lex();
         es = _es;
         _es.donot_get = true;
+        SQ_HOOK_DELETE_START();  /* suppress member access events inside delete expr */
         PrefixedExpr();
+        SQ_HOOK_DELETE_END();
         if(_es.etype==EXPR) Error(_SC("can't delete an expression"));
         if(_es.etype==BASE) Error(_SC("can't delete 'base'"));
         if(_es.etype==OBJECT) {
@@ -1543,6 +1566,7 @@ public:
                 if(defparams > 0) Error(_SC("function with default parameters cannot have variable number of parameters"));
                 funcstate->AddParameter(_fs->CreateString(_SC("vargv")));
                 funcstate->_varparams = true;
+                SQ_HOOK_FUNC_PARAM("...");
                 Lex();
                 if(_token != _SC(')')) Error(_SC("expected ')'"));
                 break;
@@ -1550,6 +1574,7 @@ public:
             else {
                 paramname = Expect(TK_IDENTIFIER);
                 funcstate->AddParameter(paramname);
+                SQ_HOOK_FUNC_PARAM(_stringval(paramname));
                 if(_token == _SC('=')) {
                     Lex();
                     Expression();
@@ -1564,6 +1589,9 @@ public:
             }
         }
         Expect(_SC(')'));
+        /* _lasttokenline is the line at the start of the last Lex() call, which
+         * is the line of ')' — correct for correlating with /// doc-comments. */
+        SQ_HOOK_FUNC_DEF_EMIT(_lex._lasttokenline);
 		if (boundtarget != 0xFF) {
 			_fs->PopTarget();
 		}

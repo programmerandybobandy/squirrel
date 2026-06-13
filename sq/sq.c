@@ -16,6 +16,7 @@
 #include <sqstdmath.h>
 #include <sqstdstring.h>
 #include <sqstdaux.h>
+#include "sq_emit.h" /* symbol emission — not part of upstream */
 
 #ifdef SQUNICODE
 #define scfprintf fwprintf
@@ -75,6 +76,7 @@ void PrintUsage()
         _SC("   -o              specifies output file for the -c option\n")
         _SC("   -c              compiles only\n")
         _SC("   -d              generates debug infos\n")
+        _SC("   -S              emit symbol events to stdout (KEY/MEMBER JSON lines)\n")
         _SC("   -v              displays version infos\n")
         _SC("   -h              prints help\n"));
 }
@@ -108,6 +110,9 @@ int getargs(HSQUIRRELVM v,int argc, char* argv[],SQInteger *retval)
                     break;
                 case 'c':
                     compiles_only = 1;
+                    break;
+                case 'S': /* emit symbol events to stdout (sq_emit.c) */
+                    g_emit_symbols = 1;
                     break;
                 case 'o':
                     if(arg < argc) {
@@ -152,6 +157,7 @@ int getargs(HSQUIRRELVM v,int argc, char* argv[],SQInteger *retval)
 
             //sq_createslot(v,-3);
             //sq_pop(v,1);
+            sq_set_source_name(filename); /* for sq_emit.c symbol events */
             if(compiles_only) {
                 if(SQ_SUCCEEDED(sqstd_loadfile(v,filename,SQTrue))){
                     const SQChar *outfile = _SC("out.cnut");
